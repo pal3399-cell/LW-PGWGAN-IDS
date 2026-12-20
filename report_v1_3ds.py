@@ -1,0 +1,322 @@
+"""Aggregate reproduction results into green LaTeX tables and figures for the manuscript.
+
+All values produced here come from runs of run.py on public data. Every table body is wrapped
+in \\color{repro} (green) so tentative reproduction values are visually distinct.
+"""
+import glob, json, math, os, sys
+import numpy as np
+from scipy import stats
+
+R = os.environ.get("RESDIR", "./results"); C = "./cache"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "./build"
+T, F = f"{OUT}/tables", f"{OUT}/figures"
+os.makedirs(T, exist_ok=True); os.makedirs(F, exist_ok=True)
+DS = {"iot23": "IoT-23", "unsw": "UNSW-NB15", "veremi": "VeReMi"}
+NAMES = {"noaug": "No augmentation", "ros": "Random oversampling", "cw": "Class weighting",
+         "smote": "SMOTE~\\cite{chawla2002smote}", "adasyn": "ADASYN~\\cite{he2008adasyn}",
+         "cvae": "Conditional VAE~\\cite{kingma2013auto}", "vanilla": "Vanilla GAN",
+         "cgan": "CGAN~\\cite{mirza2014conditional}", "wgangp": "WGAN-GP (static, no FM)",
+         "lw@1.0": "LW-PGWGAN-IDS", "lw": "LW-PGWGAN-IDS", "noprog": "w/o progressive training",
+         "nogp": "w/o gradient penalty (weight clipping)", "nofm": "w/o feature matching",
+         "nocond": "w/o conditional generation"}
+
+
+def load(prefix):
+    return [json.load(open(f)) for f in sorted(glob.glob(f"{R}/{prefix}_*.json"))]
+
+
+def vals(runs, key, m):
+    return np.array([r["runs"][key][m] for r in runs if key in r["runs"] and m in r["runs"][key]], float)
+
+
+def pm(v, nd=2, bold=False):
+    if len(v) == 0 or np.all(np.isnan(v)): return "---"
+    s = f"{np.nanmean(v):.{nd}f} \\pm {np.nanstd(v, ddof=1) if len(v) > 1 else 0:.{nd}f}"
+    return f"$\\mathbf{{{s}}}$" if bold else f"${s}$"
+
+
+def welch(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    t, p = stats.ttest_ind(a, b, equal_var=False)
+    va, vb = a.var(ddof=1) / len(a), b.var(ddof=1) / len(b)
+    df = (va + vb) ** 2 / (va ** 2 / (len(a) - 1) + vb ** 2 / (len(b) - 1)) if va + vb > 0 else np.nan
+    d = a.mean() - b.mean(); h = stats.t.ppf(0.975, df) * math.sqrt(va + vb) if va + vb > 0 else 0
+    return d, d - h, d + h, t, df, p
+
+
+def table(name, caption, label, colspec, header, rows, note=None, size="\\small", resize=False):
+    body = "\n".join(rows)
+    tab = f"\\begin{{tabular}}{{{colspec}}}\n\\toprule\n{header} \\\\\n\\midrule\n{body}\n\\bottomrule\n\\end{{tabular}}"
+    if resize: tab = "\\resizebox{\\linewidth}{!}{%\n" + tab + "}"
+    s = (f"\\begin{{table}}[htbp]\n\\centering\n\\caption{{\\repro{{{caption}}}}}\n\\label{{{label}}}\n{size}\n"
+         f"\\color{{repro}}\n{tab}\n" + (f"\n\\par\\smallskip{{\\footnotesize {note}}}\n" if note else "") + "\\end{table}\n")
+    open(f"{T}/{name}.tex", "w").write(s)
+
+
+def main():
+    M = {ds: load(f"main_{ds}") for ds in DS}
+    Z = {ds: load(f"zero_{ds}") for ds in DS}
+    X = load("cross")
+    nseeds = {ds: len(v) for ds, v in M.items()}
+    print("seeds:", nseeds, {ds: len(v) for ds, v in Z.items()}, "cross", len(X))
+    io = M["iot23"]
+    summ = {}
+
+    # ---- dataset summary
+    rows = []
+    for ds in DS:
+        d = np.load(f"{C}/{ds}.npz")
+        y = np.concatenate([d["ytr"], d["yva"], d["yte"]]); cnt = np.bincount(y)
+        rows.append(f"{DS[ds]} & {len(y):,} & {d['Xtr'].shape[1]} & {len(cnt)-1} & "
+                    f"{cnt.max()/cnt.min():.0f}:1 & {len(d['ytr']):,} / {len(d['yva']):,} / {len(d['yte']):,} \\\\")
+    table("repro_datasets", "Reproduction data after preprocessing (single stratified 70/15/15 split).",
+          "tab:repro_datasets", "@{}lrrrrr@{}",
+          "\\textbf{Dataset} & \\textbf{Flows} & \\textbf{Features} & \\textbf{Attack classes} & \\textbf{Max IR} & \\textbf{Train / val / test}",
+          rows)
+
+    # ---- baselines (IoT-23)
+    order = ["noaug", "ros", "cw", "smote", "adasyn", "cvae", "vanilla", "cgan", "wgangp", "lw@1.0"]
+    fam = {"noaug": "None", "ros": "Classical", "cvae": "Generative", "lw@1.0": "Proposed"}
+    best = {m: max(order, key=lambda k: np.nanmean(vals(io, k, m)) if len(vals(io, k, m)) else -1) for m in ["acc", "f1", "eta"]}
+    best["far"] = min(order, key=lambda k: np.nanmean(vals(io, k, "far")) if len(vals(io, k, "far")) else 1e9)
+    rows = []
+    for k in order:
+        if k in ("ros", "cvae", "lw@1.0") and rows: rows.append("\\midrule")
+        cells = [pm(vals(io, k, m), 3 if m == "eta" else 2, bold=(best[m] == k)) for m in ["acc", "f1", "far", "eta"]]
+        rows.append(f"{fam.get(k, '')} & {NAMES[k]} & " + " & ".join(cells) + " \\\\")
+    rows.insert(-1, "CTGAN~\\cite{xu2019ctgan} & & \\multicolumn{4}{c}{not run (requires PyTorch, unavailable here)} \\\\")
+    table("repro_baselines",
+          f"Downstream IDS performance on IoT-23 with different imbalance-handling strategies (reproduction; $\\alpha = 1.0$; mean $\\pm$ std over {nseeds['iot23']} seeds). F1 is macro-averaged; FAR is the fraction of benign flows flagged as attacks; $\\eta_{{\\text{{rare}}}}$ is Eq.~\\eqref{{eq:rare_class_metric}} over attack classes below 5\\% of the training data. Bold marks the best mean per column.",
+          "tab:baselines", "@{}llcccc@{}",
+          "\\textbf{Family} & \\textbf{Method} & \\textbf{Accuracy (\\%)} & \\textbf{Macro-F1 (\\%)} & \\textbf{FAR (\\%)} & $\\boldsymbol{\\eta_{\\text{rare}}}$",
+          rows, resize=True)
+
+    # ---- quality (IoT-23)
+    q_order = ["smote", "adasyn", "cvae", "vanilla", "cgan", "wgangp", "lw"]
+    def qv(k, m): return np.array([r["quality"][k][m] for r in io if k in r["quality"]], float)
+    def tv(k): return np.array([r["gen"][k]["train_s"] / 60 for r in io if k in r["gen"]], float)
+    rows = []
+    for k in q_order:
+        nm = NAMES["lw"] + " (after ARS gate)" if k == "lw" else NAMES[k]
+        tt = pm(tv(k), 1) if k in io[0]["gen"] else "---"
+        rows.append(f"{nm} & {pm(qv(k,'mmd'),3)} & {pm(qv(k,'fid'),1)} & {pm(qv(k,'ars_pass'),1)} & {pm(qv(k,'ars_mean'),3)} & {tt} \\\\")
+    table("repro_quality",
+          "Synthetic-data quality on IoT-23 (reproduction; mean $\\pm$ std over seeds). MMD$^2$ is computed per augmented class on standardized features and averaged; FID uses the 128-dimensional penultimate activations of each seed's trained LW-PGWGAN critic; ARS pass rate is the share of the synthetic records used for augmentation with ARS $\\geq 0.80$. Training time is wall-clock on a 2-core CPU.",
+          "tab:repro_quality", "@{}lccccc@{}",
+          "\\textbf{Method} & \\textbf{MMD$^2$} $\\downarrow$ & \\textbf{FID} $\\downarrow$ & \\textbf{ARS pass (\\%)} $\\uparrow$ & \\textbf{Mean ARS} $\\uparrow$ & \\textbf{Train (min)}",
+          rows, resize=True)
+
+    # ---- alpha sweep (IoT-23)
+    rows = []
+    for k, lab in [("noaug", "0 (no augmentation)"), ("lw@0.25", "0.25"), ("lw@0.5", "0.5"), ("lw@1.0", "1.0"), ("lw@2.0", "2.0")]:
+        rows.append(f"{lab} & " + " & ".join(pm(vals(io, k, m), 3 if m == "eta" else 2) for m in ["acc", "prec", "rec", "f1", "far", "eta"]) + " \\\\")
+    table("repro_alpha", "Effect of the synthetic-to-real ratio $\\alpha$ on IoT-23 (reproduction; LW-PGWGAN-IDS; mean $\\pm$ std over seeds).",
+          "tab:repro_alpha", "@{}lcccccc@{}",
+          "$\\boldsymbol{\\alpha}$ & \\textbf{Acc. (\\%)} & \\textbf{Prec. (\\%)} & \\textbf{Rec. (\\%)} & \\textbf{Macro-F1 (\\%)} & \\textbf{FAR (\\%)} & $\\boldsymbol{\\eta_{\\text{rare}}}$",
+          rows, resize=True)
+
+    # ---- ablation (IoT-23)
+    full = vals(io, "lw@1.0", "f1"); rows = [f"Full LW-PGWGAN-IDS & {pm(vals(io,'lw@1.0','acc'))} & {pm(full)} & --- & {pm(vals(io,'lw@1.0','eta'),3)} \\\\"]
+    for k in ["noprog", "nogp", "nofm", "nocond", "wgangp"]:
+        f = vals(io, k, "f1"); dlt = np.mean(f) - np.mean(full)
+        rows.append(f"{NAMES[k] if k!='wgangp' else 'WGAN-GP (no progressive, no FM)'} & {pm(vals(io,k,'acc'))} & {pm(f)} & ${dlt:+.2f}$ & {pm(vals(io,k,'eta'),3)} \\\\")
+    table("repro_ablation", "Ablation on IoT-23 (reproduction; $\\alpha = 1.0$; mean $\\pm$ std over seeds). $\\Delta$ is the change in mean macro-F1 relative to the full model.",
+          "tab:repro_ablation", "@{}lcccc@{}",
+          "\\textbf{Configuration} & \\textbf{Accuracy (\\%)} & \\textbf{Macro-F1 (\\%)} & $\\boldsymbol{\\Delta}$\\textbf{F1 (pp)} & $\\boldsymbol{\\eta_{\\text{rare}}}$",
+          rows, resize=True)
+
+    # ---- per-dataset
+    rows = []
+    for ds in DS:
+        for k in ["noaug", "lw@1.0"]:
+            rows.append(f"{DS[ds] if k=='noaug' else ''} & {NAMES[k]} & " + " & ".join(pm(vals(M[ds], k, m), 3 if m == 'eta' else 2) for m in ["acc", "f1", "far", "eta"]) + " \\\\")
+        if ds != "veremi": rows.append("\\midrule")
+    table("repro_perdataset", "Per-dataset (in-domain) results of the reproduction ($\\alpha = 1.0$; mean $\\pm$ std over seeds).",
+          "tab:repro_perdataset", "@{}llcccc@{}",
+          "\\textbf{Dataset} & \\textbf{Method} & \\textbf{Accuracy (\\%)} & \\textbf{Macro-F1 (\\%)} & \\textbf{FAR (\\%)} & $\\boldsymbol{\\eta_{\\text{rare}}}$",
+          rows, resize=True)
+
+    # ---- zero-day
+    rows = []
+    for ds in DS:
+        z = Z[ds]
+        if not z: continue
+        g = lambda k, m: np.array([r["runs"][k][m] for r in z], float)
+        rows.append(f"{DS[ds]} & {', '.join(z[0]['held'])} & {pm(g('noaug','f1_unseen'),1)} & {pm(g('lw','f1_unseen'),1)} & "
+                    f"{pm(g('noaug','f1_seen'),1)} & {pm(g('lw','f1_seen'),1)} & {pm(g('noaug','unseen_rejected'),1)} & {pm(g('lw','unseen_rejected'),1)} \\\\")
+    table("repro_zero",
+          "Zero-day open-world results of the reproduction (two attack families withheld from all training and validation; a flow is rejected as \\emph{unknown} when the maximum ensemble probability is below 0.6; mean $\\pm$ std over seeds). Unseen F1 is the F1 of the unknown decision; seen F1 is macro-F1 over known classes on known-class test flows.",
+          "tab:repro_zero", "@{}llcccccc@{}",
+          "& & \\multicolumn{2}{c}{\\textbf{Unseen F1 (\\%)}} & \\multicolumn{2}{c}{\\textbf{Seen F1 (\\%)}} & \\multicolumn{2}{c}{\\textbf{Unseen rejected (\\%)}} \\\\\n\\cmidrule(lr){3-4}\\cmidrule(lr){5-6}\\cmidrule(lr){7-8}\n\\textbf{Dataset} & \\textbf{Withheld} & \\textbf{Base} & \\textbf{LW} & \\textbf{Base} & \\textbf{LW} & \\textbf{Base} & \\textbf{LW}",
+          rows, resize=True)
+
+    # ---- per-class FAR / miss (IoT-23)
+    cls = io[0]["classes"]
+    rows = []
+    for c in range(1, len(cls)):
+        g = lambda k, m: np.array([100 * r["runs"][k][m][c] for r in io], float)
+        rows.append(f"{cls[c].replace('&','\\&')} & {pm(g('noaug','far_c'))} & {pm(g('lw@1.0','far_c'))} & {pm(g('noaug','miss_c'),1)} & {pm(g('lw@1.0','miss_c'),1)} \\\\")
+    s = ("\\begin{table}[htbp]\n\\centering\n\\caption{\\repro{Per-attack false alarm rate (FAR: share of flows of all other classes, including benign, predicted as this class) and miss rate ($1-$recall) on IoT-23 (reproduction; \\%, mean $\\pm$ std over seeds).}}\n\\label{tab:far_per_class}\n\\small\n\\color{repro}\n"
+         "\\begin{tabular}{@{}lcccc@{}}\n\\toprule\n& \\multicolumn{2}{c}{\\textbf{FAR (\\%)}} & \\multicolumn{2}{c}{\\textbf{Miss rate (\\%)}} \\\\\n\\cmidrule(lr){2-3}\\cmidrule(lr){4-5}\n"
+         "\\textbf{Attack class} & \\textbf{Baseline} & \\textbf{LW-PGWGAN} & \\textbf{Baseline} & \\textbf{LW-PGWGAN} \\\\\n\\midrule\n" + "\n".join(rows) +
+         "\n\\bottomrule\n\\end{tabular}\n\\end{table}\n")
+    open(f"{T}/far_per_class.tex", "w").write(s)
+
+    # ---- cross-dataset
+    names = ["iot23", "unsw"]; allnames = ["iot23", "unsw", "veremi"]
+    def acc(meth, a, b): return np.array([r["acc"][f"{meth}|{a}|{b}"] for r in X], float)
+    head = " & ".join(f"\\textbf{{{DS[n]}}}" for n in allnames)
+    rows = []
+    for meth, lab in [("noaug", "No augmentation"), ("lw", "LW-PGWGAN-IDS")]:
+        rows.append(f"\\multicolumn{{4}}{{@{{}}l}}{{\\textit{{{lab}}}}} \\\\")
+        for a in allnames:
+            cells = [pm(acc(meth, a, b), 1) if a in names and b in names else "n/a" for b in allnames]
+            rows.append(f"{DS[a]} & " + " & ".join(cells) + " \\\\")
+    rows.append("\\midrule\n\\multicolumn{4}{@{}l}{\\textit{Domain shift: MMD$^2$ between benign traffic}} \\\\")
+    for a in allnames:
+        cells = []
+        for b in allnames:
+            if a == b: cells.append("---")
+            elif a in names and b in names: cells.append(pm(np.array([r["mmd"][f"{a}|{b}"] for r in X]), 3))
+            else: cells.append("n/a")
+        rows.append(f"{DS[a]} & " + " & ".join(cells) + " \\\\")
+    s = ("\\begin{table}[htbp]\n\\centering\n\\caption{\\repro{Cross-dataset transfer in the reproduction: binary (benign vs.\\ attack) accuracy (\\%, mean $\\pm$ std over seeds) when training on the row dataset and testing on the column dataset, on the seven flow features the two flow datasets share (duration, packets and bytes in each direction, TCP and UDP indicators); the diagonal is in-domain. VeReMi contains vehicle position and speed messages rather than network flows, so it shares no features with the other two and is marked n/a. Bottom: MMD$^2$ between the benign traffic of each pair in a pooled standardized space.}}\n\\label{tab:transfer_matrix}\n\\small\n\\color{repro}\n"
+         f"\\begin{{tabular}}{{@{{}}lccc@{{}}}}\n\\toprule\n\\textbf{{Train $\\downarrow$ / Test $\\rightarrow$}} & {head} \\\\\n\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}\n\\end{table}\n")
+    open(f"{T}/cross_matrix.tex", "w").write(s)
+
+    # ---- statistical tests
+    tests = []
+    def add(dsn, metric, comp, a, b): tests.append((dsn, metric, comp, a, b))
+    for m, lab in [("acc", "Accuracy"), ("f1", "Macro-F1"), ("far", "FAR"), ("eta", "$\\eta_{\\text{rare}}$")]:
+        add("IoT-23", lab, "LW vs.\\ no augmentation", vals(io, "lw@1.0", m), vals(io, "noaug", m))
+    for k in ["wgangp", "smote", "ros", "cgan"]:
+        add("IoT-23", "Macro-F1", f"LW vs.\\ {NAMES[k].split('~')[0]}", vals(io, "lw@1.0", "f1"), vals(io, k, "f1"))
+    for k in ["noprog", "nogp", "nofm", "nocond"]:
+        add("IoT-23", "Macro-F1", f"Full vs.\\ {NAMES[k].split(' (')[0]}", vals(io, "lw@1.0", "f1"), vals(io, k, "f1"))
+    for ds in ["unsw", "veremi"]:
+        add(DS[ds], "Macro-F1", "LW vs.\\ no augmentation", vals(M[ds], "lw@1.0", "f1"), vals(M[ds], "noaug", "f1"))
+    for ds in DS:
+        if Z[ds]:
+            add(DS[ds], "Unseen F1", "LW vs.\\ no augmentation", [r["runs"]["lw"]["f1_unseen"] for r in Z[ds]], [r["runs"]["noaug"]["f1_unseen"] for r in Z[ds]])
+    res = [welch(a, b) for *_, a, b in tests]
+    ps = np.array([r[5] for r in res]); order_ = np.argsort(ps); adj = np.empty_like(ps); prev = 0
+    for i, j in enumerate(order_):
+        prev = max(prev, min(1, (len(ps) - i) * ps[j])); adj[j] = prev
+    rows = []
+    for (dsn, metric, comp, a, b), (d, lo, hi, t, df, p), pa in zip(tests, res, adj):
+        ptxt = "$<10^{-4}$" if pa < 1e-4 else f"{pa:.4f}" if pa < 0.01 else f"{pa:.3f}"
+        rows.append(f"{dsn} & {metric} & {comp} & ${d:+.2f}$ & $[{lo:+.2f}, {hi:+.2f}]$ & ${t:.2f}$ & {df:.1f} & {ptxt} \\\\")
+    table("repro_stats", f"Statistical validation of the reproduction (Welch's $t$-test, {len(tests)} comparisons, Holm-adjusted $p$; $\\Delta$ in percentage points except $\\eta_{{\\text{{rare}}}}$).",
+          "tab:repro_stats", "@{}lllcccrc@{}",
+          "\\textbf{Dataset} & \\textbf{Metric} & \\textbf{Comparison} & $\\boldsymbol{\\Delta}$ & \\textbf{95\\% CI} & $\\boldsymbol{t}$ & \\textbf{df} & $\\boldsymbol{p_{\\text{Holm}}}$",
+          rows, size="\\scriptsize", resize=True)
+    summ["stats"] = [(t[0], t[1], t[2], float(r[0]), float(r[1]), float(r[2]), float(p)) for t, r, p in zip(tests, res, adj)]
+
+    # ---- summary numbers for the text
+    for ds in DS:
+        for k in ["noaug", "lw@1.0"]:
+            for m in ["acc", "f1", "far", "eta"]:
+                v = vals(M[ds], k, m); summ[f"{ds}|{k}|{m}"] = [float(np.mean(v)), float(np.std(v, ddof=1))] if len(v) else None
+    for k in order + ["lw@0.25", "lw@0.5", "lw@2.0", "noprog", "nogp", "nofm", "nocond"]:
+        v = vals(io, k, "f1"); summ[f"iot23|{k}|f1"] = [float(np.mean(v)), float(np.std(v, ddof=1))] if len(v) else None
+    for k in q_order:
+        summ[f"q|{k}"] = {m: float(np.mean(qv(k, m))) for m in ["mmd", "fid", "ars_pass", "ars_mean"]}
+    for ds in DS:
+        if Z[ds]:
+            for k in ["noaug", "lw"]:
+                for m in ["f1_unseen", "f1_seen"]:
+                    summ[f"zero|{ds}|{k}|{m}"] = float(np.mean([r["runs"][k][m] for r in Z[ds]]))
+    if X:
+        for kk in X[0]["acc"]: summ[f"cross|{kk}"] = float(np.mean([r["acc"][kk] for r in X]))
+    json.dump(summ, open(f"{R}/summary.json", "w"), indent=1)
+    figures(io, Z, cls)
+    print("report written to", OUT)
+
+
+def figures(io, Z, cls):
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    G = "#1a7f37"
+    plt.rcParams.update({"font.size": 9})
+    # confusion matrices
+    labs = [c.replace("&", "\\&") for c in cls]
+    panels = []
+    for k, t in [("noaug", "(a) Baseline, no augmentation"), ("lw@1.0", "(b) LW-PGWGAN-IDS, $\\alpha=1.0$")]:
+        cms = []
+        for r in io:
+            cm = np.array(r["runs"][k]["cm"], float); cms.append(cm / np.maximum(cm.sum(1, keepdims=True), 1))
+        panels.append((t, np.mean(cms, 0), cls, cls))
+    zi = [r for r in Z["iot23"] if r["seed"] == 42]
+    if zi and "cm_open" in zi[0]["runs"]["lw"]:
+        cm = np.array(zi[0]["runs"]["lw"]["cm_open"], float)
+        held = zi[0]["held"]; K = len(cls)
+        cols = [i for i in range(K) if cls[i] not in held] + [K]
+        cm = cm[:, cols]; rowsum = cm.sum(1, keepdims=True); keep = rowsum[:, 0] > 0
+        panels.append(("(c) Open world, LW (seed 42)", cm[keep] / rowsum[keep],
+                       [c for c, k_ in zip(cls + ["unknown"], keep) if k_], [cls[i] for i in cols[:-1]] + ["unknown"]))
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.3))
+    for ax, (t, cm, rl, cl) in zip(np.atleast_1d(axes), panels):
+        im = ax.imshow(cm, cmap="Greens", vmin=0, vmax=1)
+        ax.set_title(t, fontsize=10, color=G)
+        ax.set_xticks(range(len(cl))); ax.set_xticklabels(cl, rotation=60, ha="right", fontsize=7)
+        ax.set_yticks(range(len(rl))); ax.set_yticklabels(rl, fontsize=7)
+        ax.set_xlabel("Predicted"); ax.set_ylabel("True")
+        for i in range(cm.shape[0]):
+            for j in range(cm.shape[1]):
+                if cm[i, j] >= 0.005:
+                    ax.text(j, i, f"{cm[i,j]:.2f}", ha="center", va="center", fontsize=6, color="white" if cm[i, j] > 0.55 else "black")
+    fig.colorbar(im, ax=axes, fraction=0.015)
+    fig.savefig(f"{F}/confusion_matrices.pdf", bbox_inches="tight"); plt.close(fig)
+
+    # real vs synthetic
+    d = np.load(f"{C}/iot23.npz"); feats = [str(f) for f in d["features"]]
+    S = np.load(f"{R}/samples_iot23_42.npz")
+    X, y = d["Xtr"], d["ytr"]
+    rare = sorted([int(c) for c in S.files], key=lambda c: (y == c).sum())[:3]
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.decomposition import PCA
+    from scipy.stats import gaussian_kde
+    rf = RandomForestClassifier(100, n_jobs=2, random_state=0).fit(X, y)
+    cont = [j for j in np.argsort(rf.feature_importances_)[::-1] if len(np.unique(X[:, j])) > 10][:6]
+    fig = plt.figure(figsize=(12, 5.2)); gs = fig.add_gridspec(2, 5)
+    colors = ["#1b9e77", "#d95f02", "#7570b3"]
+    for k, j in enumerate(cont):
+        ax = fig.add_subplot(gs[k % 2, k // 2])
+        for ci, c in enumerate(rare):
+            for data, ls in [(X[y == c, j], "-"), (S[str(c)][:, j], "--")]:
+                if len(data) > 3 and data.std() > 1e-6:
+                    lo, hi = np.percentile(np.concatenate([X[y == c, j], S[str(c)][:, j]]), [0.5, 99.5])
+                    gx = np.linspace(lo, hi, 200)
+                    try: ax.plot(gx, gaussian_kde(data)(gx), ls, color=colors[ci], lw=1.3)
+                    except Exception: pass
+        ax.set_title(feats[j].replace("_", " "), fontsize=8); ax.tick_params(labelsize=6)
+    ax = fig.add_subplot(gs[:, 3:])
+    mr = np.isin(y, rare)
+    pca = PCA(2, random_state=0).fit(X[mr])
+    for ci, c in enumerate(rare):
+        A = pca.transform(X[y == c]); B = pca.transform(S[str(c)][:800])
+        ax.scatter(A[:, 0], A[:, 1], s=5, c=colors[ci], alpha=.55, label=f"{cls[c]} real")
+        ax.scatter(B[:, 0], B[:, 1], s=7, c=colors[ci], alpha=.55, marker="x", label=f"{cls[c]} synthetic")
+    ax.set_title("(b) PCA of real (dots) vs. synthetic (crosses)", fontsize=9, color=G); ax.legend(fontsize=7, markerscale=2)
+    fig.text(0.02, 0.98, "(a) Densities of the six most important continuous features: solid = real, dashed = synthetic (standardized units)",
+             fontsize=9, color=G, va="top")
+    fig.tight_layout(rect=(0, 0, 1, 0.95)); fig.savefig(f"{F}/real_vs_synthetic.pdf", bbox_inches="tight"); plt.close(fig)
+
+    # training curves (LW, IoT-23)
+    fig, axs = plt.subplots(1, 2, figsize=(10, 3.4))
+    logs = [np.array(r["gen"]["lw"]["log"]) for r in io]
+    L = min(len(l) for l in logs)
+    ep = logs[0][:L, 0]
+    for ax, col, lab in [(axs[0], 3, "Wasserstein estimate $\\mathbb{E}[D(x)]-\\mathbb{E}[D(\\tilde{x})]$"), (axs[1], 2, "Critic loss (incl. gradient penalty)")]:
+        Mv = np.vstack([l[:L, col] for l in logs]); mu, sd = Mv.mean(0), Mv.std(0, ddof=1)
+        ax.plot(ep, mu, color=G); ax.fill_between(ep, mu - sd, mu + sd, color=G, alpha=.2)
+        for l in logs:
+            ph = l[:L, 4];
+            for b in np.where(np.diff(ph) != 0)[0]: ax.axvline(ep[b + 1], ls="--", color="gray", lw=.8)
+            break
+        ax.set_xlabel("Epoch"); ax.set_title(lab, fontsize=9); ax.grid(alpha=.3)
+    fig.tight_layout(); fig.savefig(f"{F}/repro_training_loss.pdf"); plt.close(fig)
+
+
+if __name__ == "__main__":
+    main()

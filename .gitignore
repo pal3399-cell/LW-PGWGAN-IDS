@@ -1,0 +1,6 @@
+data/
+cache*/
+build/
+__pycache__/
+*.pyc
+.DS_Store
